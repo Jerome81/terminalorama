@@ -1,0 +1,20 @@
+[Unit]
+Description=Terminalorama OPI Payment Terminal Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=outpost
+Group=outpost
+WorkingDirectory=/home/outpost/code/terminalorama
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/home/outpost/code/terminalorama/.env
+ExecStart=/usr/bin/python3 -m terminalorama --host 127.0.0.1 --port 8080 --callback-port 4102
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target
+
