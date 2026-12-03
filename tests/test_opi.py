@@ -136,11 +136,59 @@ class TestOPIProtocol(unittest.TestCase):
 
         resp_xml = build_device_response(dev_req)
         resp_root = ET.fromstring(resp_xml)
-        # Must preserve callback RequestID="2001.1", not payment RequestID="2001"
+        # Must preserve callback RequestID="2001.1" and SequenceID="1", not payment RequestID="2001"
         self.assertEqual(resp_root.attrib["WorkstationID"], "POS-1")
         self.assertEqual(resp_root.attrib["RequestID"], "2001.1")
         self.assertEqual(resp_root.attrib["RequestType"], "Output")
+        self.assertEqual(resp_root.attrib["SequenceID"], "1")
         self.assertEqual(resp_root.attrib["OverallResult"], "Success")
+
+    def test_device_request_multiple_outputs_and_metadata(self) -> None:
+        callback_xml = """\ufeff<?xml version="1.0" encoding="utf-8"?>
+<DeviceRequest WorkstationID="POS-1"
+               RequestID="2005.2"
+               RequestType="Output"
+               SequenceID="7"
+               POPID="01"
+               ApplicationSender="EFT"
+               xmlns="http://www.nrf-arts.org/IXRetail/namespace">
+  <Output OutDeviceTarget="CashierDisplay">
+    <TextLine>Zahlung erfolgt</TextLine>
+  </Output>
+  <Output OutDeviceTarget="Printer" TicketType="CustomerReceipt">
+    <TextLine>KUNDENBELEG</TextLine>
+    <TextLine>CHF 12.50</TextLine>
+  </Output>
+  <Output OutDeviceTarget="E-Journal">
+    <E-Journal><Status>OK</Status></E-Journal>
+  </Output>
+</DeviceRequest>"""
+        dev_req = parse_device_request(callback_xml)
+        self.assertEqual(dev_req.sequence_id, "7")
+        self.assertEqual(dev_req.pop_id, "01")
+        self.assertEqual(dev_req.application_sender, "EFT")
+        self.assertEqual(len(dev_req.outputs), 3)
+
+        from terminalorama.opi import CallbackCollector
+
+        collector = CallbackCollector()
+        resp_xml = collector.handle_device_request(dev_req)
+        self.assertEqual(collector.intermediate_statuses, ["Zahlung erfolgt"])
+        self.assertEqual(collector.customer_receipt_lines, ["KUNDENBELEG", "CHF 12.50"])
+        self.assertEqual(len(collector.e_journals), 1)
+        self.assertEqual(collector.printer_callbacks, 1)
+
+        resp_root = ET.fromstring(resp_xml)
+        self.assertEqual(resp_root.attrib["SequenceID"], "7")
+        self.assertEqual(resp_root.attrib["POPID"], "01")
+        self.assertEqual(resp_root.attrib["ApplicationSender"], "EFT")
+        ns = {"opi": OPI_NAMESPACE}
+        out_els = resp_root.findall("opi:Output", ns)
+        self.assertEqual(
+            [el.attrib["OutDeviceTarget"] for el in out_els],
+            ["CashierDisplay", "Printer", "E-Journal"],
+        )
+        self.assertTrue(all(el.attrib["OutResult"] == "Success" for el in out_els))
 
     def test_build_service_request(self) -> None:
         xml_str, req_id = build_service_request("Login", workstation_id="POS-1", request_id="2501")
@@ -295,6 +343,23 @@ class TestHTTPServerIntegration(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(data["success"])
         self.assertEqual(data["amount_cents"], 4200)
+
+    def test_pay_auto_recovers_from_print_last_ticket(self) -> None:
+        self.opi_terminal.require_reprint = True
+        code, data = self._post(
+            "/pay",
+            {
+                "ip": self.opi_terminal.host,
+                "port": self.opi_terminal.port,
+                "amount": 15.00,
+                "currency": "CHF",
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(data["success"])
+        self.assertEqual(data["status"], "approved")
+        self.assertEqual(data["amount_cents"], 1500)
+        self.assertFalse(self.opi_terminal.require_reprint)
 
 
 if __name__ == "__main__":

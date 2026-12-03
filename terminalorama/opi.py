@@ -221,7 +221,7 @@ def read_opi_frame(sock: socket.socket) -> str:
     if length == 0 or length > MAX_FRAME_SIZE:
         raise OPIError(f"Ungültige OPI-Nachrichtenlänge vom Terminal: {length} Bytes")
     payload = _recv_exact(sock, length)
-    return payload.decode("utf-8", errors="replace")
+    return payload.decode("utf-8", errors="replace").lstrip("\ufeff").rstrip("\x00")
 
 
 # ---------------------------------------------------------------------------
@@ -372,6 +372,16 @@ def build_service_request(
 
 
 @dataclass
+class ParsedDeviceOutput:
+    """Single `<Output>` element inside an incoming `<DeviceRequest>`."""
+
+    out_device_target: str | None = None
+    ticket_type: str | None = None
+    text_lines: list[str] = field(default_factory=list)
+    e_journal_xml: str | None = None
+
+
+@dataclass
 class ParsedDeviceRequest:
     """Parsed representation of an incoming `<DeviceRequest>` callback from the terminal."""
 
@@ -379,6 +389,10 @@ class ParsedDeviceRequest:
     request_id: str
     request_type: str
     sequence_id: str | None = None
+    pop_id: str | None = None
+    application_sender: str | None = None
+    namespace: str = OPI_NAMESPACE
+    outputs: list[ParsedDeviceOutput] = field(default_factory=list)
     out_device_target: str | None = None
     ticket_type: str | None = None
     text_lines: list[str] = field(default_factory=list)
@@ -399,23 +413,39 @@ def build_device_response(
 ) -> str:
     """
     Build a matching `<DeviceResponse>` for a received `<DeviceRequest>`.
-    Always copies WorkstationID, RequestID, and RequestType from the callback itself.
+    Preserves WorkstationID, RequestID, RequestType, SequenceID, POPID, ApplicationSender,
+    and acknowledges every `<Output>` and `<Input>` target from the callback.
     """
     attrs: dict[str, str] = {
         "WorkstationID": device_req.workstation_id,
         "RequestID": device_req.request_id,
         "RequestType": device_req.request_type,
         "OverallResult": overall_result,
-        "xmlns": OPI_NAMESPACE,
     }
+    if device_req.sequence_id is not None:
+        attrs["SequenceID"] = device_req.sequence_id
+    if device_req.pop_id is not None:
+        attrs["POPID"] = device_req.pop_id
+    if device_req.application_sender is not None:
+        attrs["ApplicationSender"] = device_req.application_sender
+    attrs["xmlns"] = device_req.namespace or OPI_NAMESPACE
+
     root = ET.Element("DeviceResponse", attrs)
 
-    if device_req.out_device_target:
+    output_targets: list[str] = []
+    if device_req.outputs:
+        for out in device_req.outputs:
+            if out.out_device_target:
+                output_targets.append(out.out_device_target)
+    elif device_req.out_device_target:
+        output_targets.append(device_req.out_device_target)
+
+    for target in output_targets:
         ET.SubElement(
             root,
             "Output",
             {
-                "OutDeviceTarget": device_req.out_device_target,
+                "OutDeviceTarget": target,
                 "OutResult": out_result,
             },
         )
@@ -467,10 +497,17 @@ def _find_children(elem: ET.Element, name: str) -> list[ET.Element]:
     return [child for child in elem if _local_name(child.tag) == name]
 
 
+def _extract_namespace(tag: str) -> str:
+    if tag.startswith("{") and "}" in tag:
+        return tag[1:].split("}", 1)[0]
+    return OPI_NAMESPACE
+
+
 def parse_device_request(xml_str: str) -> ParsedDeviceRequest:
-    """Parse an incoming `<DeviceRequest>` XML string."""
+    """Parse an incoming `<DeviceRequest>` XML string (including multi-`<Output>` payloads)."""
+    cleaned_xml = xml_str.lstrip("\ufeff").rstrip("\x00").strip()
     try:
-        root = ET.fromstring(xml_str)
+        root = ET.fromstring(cleaned_xml)
     except ET.ParseError as exc:
         raise OPIError(f"Ungültiges DeviceRequest-XML: {exc}") from exc
 
@@ -481,38 +518,56 @@ def parse_device_request(xml_str: str) -> ParsedDeviceRequest:
     request_id = root.attrib.get("RequestID", "")
     request_type = root.attrib.get("RequestType", "Output")
     sequence_id = root.attrib.get("SequenceID")
+    pop_id = root.attrib.get("POPID")
+    application_sender = root.attrib.get("ApplicationSender")
+    namespace = _extract_namespace(root.tag)
 
-    out_target = None
-    ticket_type = None
-    text_lines: list[str] = []
-    e_journal_xml = None
-
-    output_el = _find_child(root, "Output")
-    if output_el is not None:
-        out_target = output_el.attrib.get("OutDeviceTarget")
-        ticket_type = output_el.attrib.get("TicketType")
+    outputs: list[ParsedDeviceOutput] = []
+    for output_el in _find_children(root, "Output"):
+        o_target = output_el.attrib.get("OutDeviceTarget")
+        o_ticket_type = output_el.attrib.get("TicketType")
+        o_lines: list[str] = []
         for tl in _find_children(output_el, "TextLine"):
-            text_lines.append(tl.text if tl.text is not None else "")
+            o_lines.append(tl.text if tl.text is not None else "")
+        o_ej_xml = None
         ej_el = _find_child(output_el, "E-Journal")
         if ej_el is not None:
-            e_journal_xml = ET.tostring(ej_el, encoding="unicode")
+            o_ej_xml = ET.tostring(ej_el, encoding="unicode")
+        outputs.append(
+            ParsedDeviceOutput(
+                out_device_target=o_target,
+                ticket_type=o_ticket_type,
+                text_lines=o_lines,
+                e_journal_xml=o_ej_xml,
+            )
+        )
+
+    first_out = outputs[0] if outputs else None
+    out_target = first_out.out_device_target if first_out else None
+    ticket_type = first_out.ticket_type if first_out else None
+    text_lines = list(first_out.text_lines) if first_out else []
+    e_journal_xml = first_out.e_journal_xml if first_out else None
 
     in_target = None
     input_cmd = None
     input_el = _find_child(root, "Input")
     if input_el is not None:
         in_target = input_el.attrib.get("InDeviceTarget")
-        cmd_el = _find_child(input_el, "Command")
+        cmd_el = _find_child(input_el, "Command") or _find_child(input_el, "InputCommand")
         if cmd_el is not None and cmd_el.text:
             input_cmd = cmd_el.text.strip()
         else:
-            input_cmd = input_el.attrib.get("Command")
+            input_cmd = input_el.attrib.get("Command") or input_el.attrib.get("InputCommand")
 
     return ParsedDeviceRequest(
         workstation_id=workstation_id,
         request_id=request_id,
         request_type=request_type,
         sequence_id=sequence_id,
+        pop_id=pop_id,
+        application_sender=application_sender,
+        namespace=namespace,
+        outputs=outputs,
         out_device_target=out_target,
         ticket_type=ticket_type,
         text_lines=text_lines,
@@ -774,36 +829,57 @@ class CallbackCollector:
         self.customer_receipt_lines: list[str] = []
         self.intermediate_statuses: list[str] = []
         self.e_journals: list[str] = []
+        self.callback_count: int = 0
+        self.printer_callbacks: int = 0
         self.on_status = on_status
 
     def handle_device_request(self, dev_req: ParsedDeviceRequest) -> str:
         """Process a `ParsedDeviceRequest` and return the matching `DeviceResponse` XML."""
+        outputs = dev_req.outputs
+        if not outputs and (dev_req.out_device_target or dev_req.text_lines or dev_req.e_journal_xml):
+            outputs = [
+                ParsedDeviceOutput(
+                    out_device_target=dev_req.out_device_target,
+                    ticket_type=dev_req.ticket_type,
+                    text_lines=dev_req.text_lines,
+                    e_journal_xml=dev_req.e_journal_xml,
+                )
+            ]
+
         with self._lock:
-            target = (dev_req.out_device_target or "").strip()
-            ticket_type = (dev_req.ticket_type or "").strip()
+            self.callback_count += 1
+            for out in outputs:
+                target = (out.out_device_target or "").strip()
+                ticket_type = (out.ticket_type or "").strip()
 
-            if target == "Printer":
-                self.receipt_lines.extend(dev_req.text_lines)
-                if ticket_type == "MerchantReceipt":
-                    self.merchant_receipt_lines.extend(dev_req.text_lines)
-                elif ticket_type == "CustomerReceipt":
-                    self.customer_receipt_lines.extend(dev_req.text_lines)
-            elif target in ("CashierDisplay", "CustomerDisplay", "PinPad"):
-                msg = " ".join(line.strip() for line in dev_req.text_lines if line.strip())
-                if msg:
-                    self.intermediate_statuses.append(msg)
-                    if self.on_status:
-                        try:
-                            self.on_status(msg)
-                        except Exception:
-                            pass
-            elif dev_req.text_lines:
-                self.receipt_lines.extend(dev_req.text_lines)
+                if target in ("Printer", "PrinterReceipt", "JournalPrinter"):
+                    self.printer_callbacks += 1
+                    self.receipt_lines.extend(out.text_lines)
+                    if ticket_type == "MerchantReceipt":
+                        self.merchant_receipt_lines.extend(out.text_lines)
+                    elif ticket_type == "CustomerReceipt":
+                        self.customer_receipt_lines.extend(out.text_lines)
+                elif target in ("CashierDisplay", "CustomerDisplay", "PinPad"):
+                    msg = " ".join(line.strip() for line in out.text_lines if line.strip())
+                    if msg:
+                        self.intermediate_statuses.append(msg)
+                        if self.on_status:
+                            try:
+                                self.on_status(msg)
+                            except Exception:
+                                pass
+                elif target == "E-Journal":
+                    if out.e_journal_xml:
+                        self.e_journals.append(out.e_journal_xml)
+                    elif out.text_lines:
+                        self.e_journals.append("\n".join(out.text_lines))
+                elif out.text_lines:
+                    self.receipt_lines.extend(out.text_lines)
 
-            if dev_req.e_journal_xml:
-                self.e_journals.append(dev_req.e_journal_xml)
+                if out.e_journal_xml and target != "E-Journal":
+                    self.e_journals.append(out.e_journal_xml)
 
-        # Build matching DeviceResponse echoing WorkstationID, RequestID, RequestType
+        # Build matching DeviceResponse echoing WorkstationID, RequestID, RequestType, SequenceID, etc.
         if dev_req.in_device_target:
             # Default input handling: acknowledge with boolean true for GetConfirmation or empty string
             if dev_req.input_command == "GetConfirmation":
@@ -815,25 +891,43 @@ class CallbackCollector:
 class _Channel1TCPHandler(socketserver.BaseRequestHandler):
     """Handles incoming Channel 1 (`DeviceRequest`) connections from OPI terminals."""
 
+    CHANNEL1_IDLE_TIMEOUT = 180.0
+
     def handle(self) -> None:
         server: OPICallbackServer = self.server  # type: ignore[assignment]
         sock: socket.socket = self.request
-        sock.settimeout(15.0)
+        sock.settimeout(self.CHANNEL1_IDLE_TIMEOUT)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except OSError:
+            pass
         peer_ip = self.client_address[0] if self.client_address else ""
+        if peer_ip.startswith("::ffff:"):
+            peer_ip = peer_ip[7:]
+        peer_port = self.client_address[1] if self.client_address and len(self.client_address) > 1 else 0
+        logger.info("OPI Channel 1 connection accepted from %s:%d", peer_ip, peer_port)
 
         try:
             while True:
                 try:
                     xml_str = read_opi_frame(sock)
                 except OPIConnectionError:
+                    logger.info("OPI Channel 1 connection closed by terminal %s:%d", peer_ip, peer_port)
                     break
                 logger.info("OPI Channel 1 <- DeviceRequest from %s:\n%s", peer_ip, xml_str)
                 dev_req = parse_device_request(xml_str)
                 resp_xml = server.dispatch_device_request(peer_ip, dev_req)
                 logger.info("OPI Channel 1 -> DeviceResponse to %s:\n%s", peer_ip, resp_xml)
                 sock.sendall(encode_opi_frame(resp_xml))
-        except (socket.timeout, OSError, OPIError) as exc:
-            logger.debug("Channel 1 callback connection ended (%s): %s", peer_ip, exc)
+        except socket.timeout:
+            logger.warning(
+                "OPI Channel 1 connection from %s:%d timed out after %.0fs idle",
+                peer_ip,
+                peer_port,
+                self.CHANNEL1_IDLE_TIMEOUT,
+            )
+        except (OSError, OPIError) as exc:
+            logger.warning("OPI Channel 1 callback connection error (%s:%d): %s", peer_ip, peer_port, exc)
 
 
 class _ReusableThreadingTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
@@ -914,6 +1008,9 @@ class OPIClient:
         workstation_id: str = "POS-1",
         language_code: str = "de",
         callback_server: OPICallbackServer | None = None,
+        printer_status: str = "Available",
+        e_journal_status: str = "Available",
+        journal_printer_status: str = "Available",
     ) -> None:
         self.host = host
         # Automatically migrate legacy ZVT default port 20007 to OPI default port 4100 if passed
@@ -922,6 +1019,9 @@ class OPIClient:
         self.workstation_id = workstation_id
         self.language_code = language_code
         self.callback_server = callback_server
+        self.printer_status = printer_status
+        self.e_journal_status = e_journal_status
+        self.journal_printer_status = journal_printer_status
 
     def _connect(self, connect_timeout: float | None = None) -> socket.socket:
         c_timeout = connect_timeout if connect_timeout is not None else min(self.timeout, 10.0)
@@ -952,6 +1052,7 @@ class OPIClient:
         if self.callback_server:
             self.callback_server.register_collector(self.host, collector)
 
+        started_at = time.monotonic()
         sock = self._connect()
         try:
             logger.info(
@@ -983,6 +1084,7 @@ class OPIClient:
                 if tag_name == "DeviceRequest":
                     dev_req = parse_device_request(raw_xml)
                     dev_resp_xml = collector.handle_device_request(dev_req)
+                    logger.info("OPI Channel 0 -> DeviceResponse to %s:%d:\n%s", self.host, self.port, dev_resp_xml)
                     sock.sendall(encode_opi_frame(dev_resp_xml))
                     continue
 
@@ -1004,6 +1106,27 @@ class OPIClient:
                 if resp.request_type and resp.request_type != expected_request_type:
                     raise OPIError(
                         f"OPI RequestType-Konflikt: erwartet '{expected_request_type}', erhalten '{resp.request_type}'"
+                    )
+
+                elapsed = time.monotonic() - started_at
+                if (
+                    self.callback_server
+                    and expected_request_type in ("CardPayment", "PaymentRefund", "TicketReprint")
+                    and collector.callback_count == 0
+                ):
+                    logger.warning(
+                        "OPI %s on %s:%d finished in %.1fs with NO Channel 1 DeviceRequest callbacks on port %d "
+                        "(OverallResult=%s, result_code=%s). If the terminal hung or shows 'Bon nachdrucken' / "
+                        "PrintLastTicket, verify that inbound TCP port %d is open in the firewall and the terminal's "
+                        "OPI Channel 1 / POS callback IP & port point to this host.",
+                        expected_request_type,
+                        self.host,
+                        self.port,
+                        elapsed,
+                        self.callback_server.port,
+                        resp.overall_result,
+                        resp.result_code,
+                        self.callback_server.port,
                     )
 
                 resp.receipt_lines = list(collector.receipt_lines)
@@ -1049,6 +1172,9 @@ class OPIClient:
             currency=currency,
             reference_number=reference_number or f"ORDER-{req_id if (req_id := request_id) else 'POS'}",
             language_code=self.language_code,
+            printer_status=self.printer_status,
+            e_journal_status=self.e_journal_status,
+            journal_printer_status=self.journal_printer_status,
         )
         return self._send_and_receive(
             xml_req,
@@ -1077,6 +1203,9 @@ class OPIClient:
             currency=currency,
             reference_number=reference_number,
             language_code=self.language_code,
+            printer_status=self.printer_status,
+            e_journal_status=self.e_journal_status,
+            journal_printer_status=self.journal_printer_status,
         )
         return self._send_and_receive(
             xml_req,
@@ -1099,6 +1228,9 @@ class OPIClient:
             workstation_id=self.workstation_id,
             request_id=request_id,
             language_code=self.language_code,
+            printer_status=self.printer_status,
+            e_journal_status=self.e_journal_status,
+            journal_printer_status=self.journal_printer_status,
         )
         return self._send_and_receive(
             xml_req,
@@ -1119,6 +1251,9 @@ class OPIClient:
             workstation_id=self.workstation_id,
             request_id=request_id,
             language_code=self.language_code,
+            printer_status=self.printer_status,
+            e_journal_status=self.e_journal_status,
+            journal_printer_status=self.journal_printer_status,
         )
         return self._send_and_receive(
             xml_req,
@@ -1144,6 +1279,9 @@ class OPIClient:
             workstation_id=self.workstation_id,
             request_id=request_id,
             language_code=self.language_code,
+            printer_status=self.printer_status,
+            e_journal_status=self.e_journal_status,
+            journal_printer_status=self.journal_printer_status,
         )
         resp = self._send_and_receive(
             xml_req,
@@ -1256,6 +1394,9 @@ class OPIClient:
             workstation_id=self.workstation_id,
             request_id=request_id,
             language_code=self.language_code,
+            printer_status=self.printer_status,
+            e_journal_status=self.e_journal_status,
+            journal_printer_status=self.journal_printer_status,
         )
         resp = self._send_and_receive(
             xml_req,

@@ -36,10 +36,12 @@ class TerminalRegistry:
         config_path: str | None = None,
         workstation_id: str = "POS-1",
         callback_server: OPICallbackServer | None = None,
+        printer_status: str = "Available",
     ) -> None:
         self.default_mock = default_mock
         self.workstation_id = workstation_id
         self.callback_server = callback_server
+        self.printer_status = printer_status
         self.terminals: dict[str, dict[str, Any]] = {}
         self._locks: dict[tuple[str, int], threading.Lock] = {}
         self._locks_guard = threading.Lock()
@@ -52,6 +54,8 @@ class TerminalRegistry:
                     self.default_mock = bool(data["mock"])
                 if "workstation_id" in data:
                     self.workstation_id = str(data["workstation_id"])
+                if "printer_status" in data:
+                    self.printer_status = str(data["printer_status"])
 
     def resolve_target(self, payload: dict[str, Any]) -> tuple[str, int, bool]:
         """
@@ -113,6 +117,7 @@ class TerminalRegistry:
         timeout: float = 90.0,
         workstation_id: str | None = None,
         language_code: str = "de",
+        printer_status: str | None = None,
     ) -> OPIClient | MockOPIClient:
         ws_id = workstation_id or self.workstation_id
         if is_mock:
@@ -123,6 +128,7 @@ class TerminalRegistry:
                 workstation_id=ws_id,
                 language_code=language_code,
             )
+        p_status = printer_status or self.printer_status
         return OPIClient(
             host=ip,
             port=port,
@@ -130,6 +136,7 @@ class TerminalRegistry:
             workstation_id=ws_id,
             language_code=language_code,
             callback_server=self.callback_server,
+            printer_status=p_status,
         )
 
 
@@ -331,6 +338,45 @@ class TerminaloramaRequestHandler(BaseHTTPRequestHandler):
                         request_id=retry_req_id,
                     )
 
+            # If terminal reports PrintLastTicket (or Diagnosis 545: last print failed),
+            # execute TicketReprint to clear the terminal's "Bon nachdrucken" lock and retry once.
+            if resp.overall_result == "PrintLastTicket" or resp.result_code == 545:
+                logger.warning(
+                    "Terminal %s:%d reported %s (code=%s); executing TicketReprint to clear 'Bon nachdrucken' lock",
+                    ip,
+                    port,
+                    resp.overall_result,
+                    resp.result_code,
+                )
+                reprint_resp = client.reprint()
+                if reprint_resp.success:
+                    logger.info("TicketReprint succeeded on %s:%d; retrying CardPayment", ip, port)
+                    retry_req_id = next_request_id()
+                    resp = client.authorize(
+                        amount_cents=amount_cents,
+                        currency=currency,
+                        reference_number=reference_number,
+                        request_id=retry_req_id,
+                    )
+                else:
+                    logger.error(
+                        "TicketReprint failed on %s:%d (overall_result=%s, code=%s): %s",
+                        ip,
+                        port,
+                        reprint_resp.overall_result,
+                        reprint_resp.result_code,
+                        reprint_resp.result_message,
+                    )
+                    cb_port = (
+                        self.server.registry.callback_server.port
+                        if self.server.registry.callback_server
+                        else DEFAULT_CHANNEL1_PORT
+                    )
+                    resp.result_message = (
+                        f"{resp.result_message} – Automatischer Beleg-Nachdruck (TicketReprint) fehlgeschlagen: "
+                        f"{reprint_resp.result_message} (Bitte OPI Channel 1 / Port {cb_port} prüfen)"
+                    )
+
             http_code = 200 if resp.success else 422
             self._send_json(http_code, resp.to_dict())
         finally:
@@ -493,6 +539,11 @@ def main(argv: list[str] | None = None) -> None:
         help="OPI WorkstationID sent in XML requests (default: POS-1)",
     )
     parser.add_argument(
+        "--printer-status",
+        default=os.environ.get("TERMINALORAMA_PRINTER_STATUS", "Available"),
+        help="OPI PrinterStatus sent in POSdata (default: Available)",
+    )
+    parser.add_argument(
         "--mock",
         action="store_true",
         default=os.environ.get("TERMINALORAMA_MOCK", "").lower() in ("1", "true", "yes"),
@@ -518,6 +569,7 @@ def main(argv: list[str] | None = None) -> None:
         config_path=args.config,
         workstation_id=args.workstation_id,
         callback_server=callback_server,
+        printer_status=args.printer_status,
     )
     server = TerminaloramaHTTPServer((args.host, args.port), registry=registry)
     logger.info(

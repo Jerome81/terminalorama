@@ -479,6 +479,7 @@ class _OPITerminalTCPHandler(socketserver.BaseRequestHandler):
                         lines=["BELEGKOPIE", "Zahlung erfolgt"],
                         ticket_type="CustomerReceipt",
                     )
+                server.require_reprint = False
                 resp_xml = (
                     '<?xml version="1.0" encoding="utf-8"?>\n'
                     f'<CardServiceResponse WorkstationID="{workstation_id}" '
@@ -487,6 +488,21 @@ class _OPITerminalTCPHandler(socketserver.BaseRequestHandler):
                     f'OverallResult="Success" '
                     f'xmlns="{OPI_NAMESPACE}">'
                     '<Terminal TerminalID="12345678" STAN="123456" />'
+                    "</CardServiceResponse>"
+                )
+                sock.sendall(encode_opi_frame(resp_xml))
+                return
+
+            if server.require_reprint and request_type == "CardPayment":
+                resp_xml = (
+                    '<?xml version="1.0" encoding="utf-8"?>\n'
+                    f'<CardServiceResponse WorkstationID="{workstation_id}" '
+                    f'RequestID="{request_id}" '
+                    f'RequestType="{request_type}" '
+                    f'OverallResult="PrintLastTicket" '
+                    f'xmlns="{OPI_NAMESPACE}">'
+                    '<Terminal TerminalID="12345678" STAN="123456" />'
+                    '<Diagnosis Module="EP2" HostDeclineReason="0" TerminalDeclineReason="545" />'
                     "</CardServiceResponse>"
                 )
                 sock.sendall(encode_opi_frame(resp_xml))
@@ -627,6 +643,7 @@ class MockOPIServer:
         self.callback_host = callback_host
         self.callback_port = callback_port
         self.last_transaction: dict[str, Any] | None = None
+        self.require_reprint: bool = False
         self._server = _ReusableTCPServer((host, port), _OPITerminalTCPHandler)
         self._server.owner = self  # type: ignore[attr-defined]
         self.host, self.port = self._server.server_address
